@@ -12,7 +12,7 @@ use std::io::Write;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crate::connection::{SocketConnection, TypedConnection};
+use crate::connection::{RawConnection, SocketConnection, TypedConnection};
 use crate::console::Console;
 use crate::protocol::Protocol;
 use tui_input::Input;
@@ -42,7 +42,6 @@ const CLICK_SINGLE: u32 = 1;
 const SB_BUTTON_H: u16 = 1;
 /// Scrollbar right padding.
 const SB_RIGHT_PAD: u16 = 1;
-
 
 
 /// Scroll offsets and steps: the unscrolled offset, per-key steps, and
@@ -714,6 +713,21 @@ pub fn run_tui(socket: &Path, protocols: &[Protocol]) -> Result<(), String> {
     run_tui_with_overlay(socket, protocols, |_| {})
 }
 
+/// Run the TUI over any connection the connector opens — the
+/// embedder that speaks something other than a socket path.
+#[cfg(feature = "tui")]
+pub fn run_tui_with_connector(
+    connect: Connector<'_>,
+    protocols: &[Protocol],
+) -> Result<(), String> {
+    let builtin = BuiltinTui::with_connector(connect, protocols);
+    run_tui_managed(
+        std::rc::Rc::new(std::cell::RefCell::new(builtin)),
+        |_| {},
+        |_| false,
+    )
+}
+
 /// Run the TUI client with an overlay callback.
 #[cfg(feature = "tui")]
 pub fn run_tui_with_overlay<F>(
@@ -831,26 +845,45 @@ struct TuiHooks<'a> {
 /// an ordinary layer, not a special case in the router).
 ///
 /// Shared via `Rc<RefCell<BuiltinTui>>` when a display drives it.
+/// How the TUI opens the connection a command runs on: one
+/// connection per command, whatever transport the embedder speaks —
+/// a socket path, a TCP address, anything that answers the wire.
+pub type Connector<'a> = Box<dyn FnMut() -> Result<Box<dyn RawConnection>, String> + 'a>;
+
 pub struct BuiltinTui<'a> {
     /// Log lines, scroll state, selection, and command history.
     pub state: TuiState,
     input: tui_input::Input,
     completion: CompletionState,
     mouse: MouseState,
-    socket: &'a Path,
+    connect: Connector<'a>,
     protocols: &'a [Protocol],
     vp: Option<ViewportCache>,
     exit_requested: bool,
 }
 
 impl<'a> BuiltinTui<'a> {
+    /// The TUI over a socket path: one Unix connection per command,
+    /// as the framework serves it.
     pub fn new(socket: &'a Path, protocols: &'a [Protocol]) -> Self {
+        Self::with_connector(
+            Box::new(move || {
+                SocketConnection::connect(socket)
+                    .map(|conn| Box::new(conn) as Box<dyn RawConnection>)
+            }),
+            protocols,
+        )
+    }
+
+    /// The TUI over any connection the connector opens — one per
+    /// command, whatever transport the embedder speaks.
+    pub fn with_connector(connect: Connector<'a>, protocols: &'a [Protocol]) -> Self {
         Self {
             state: TuiState::new(),
             input: tui_input::Input::default(),
             completion: CompletionState::default(),
             mouse: MouseState::default(),
-            socket,
+            connect,
             protocols,
             vp: None,
             exit_requested: false,
@@ -987,7 +1020,7 @@ impl<'a> BuiltinTui<'a> {
                     }
                 };
 
-                match execute_command(proto, args, self.socket) {
+                match execute_command(proto, args, &mut self.connect) {
                     Ok(output_lines) => state.log_lines.extend(output_lines),
                     Err(e) => state.log_lines.push(format!("Error: {e}")),
                 }
@@ -1118,13 +1151,22 @@ impl<'a> BuiltinTui<'a> {
         let mut wrapped: Vec<String> = Vec::with_capacity(self.state.log_lines.len());
         let mut offsets: Vec<usize> = Vec::with_capacity(self.state.log_lines.len());
         for s in &self.state.log_lines {
-            let clean = s.rsplit_once(CARRIAGE_RETURN).map(|(_, last)| last).unwrap_or(s);
+            let clean = s
+                .rsplit_once(CARRIAGE_RETURN)
+                .map(|(_, last)| last)
+                .unwrap_or(s);
             // Flatten stray control characters (newlines in gate/command
             // output, BEL, escape bytes, ...) to spaces: a log entry must
             // render as one ordinary wrapped line, never as broken glyphs.
             let clean: String = clean
                 .chars()
-                .map(|c| if c.is_control() && c != TAB { CONTROL_FILL } else { c })
+                .map(|c| {
+                    if c.is_control() && c != TAB {
+                        CONTROL_FILL
+                    } else {
+                        c
+                    }
+                })
                 .collect();
             let clean = clean.replace(TAB, TAB_EXPANSION);
             for (row, off) in wrap_with_offsets(&clean, inner_width, CONTINUATION_MARKER) {
@@ -1499,8 +1541,9 @@ pub fn handle_mouse_event(
                 let track_h = (area.height.saturating_sub(SB_HEIGHT_PAD)) as usize;
                 let click_y = (m.row - area.y - 1) as usize;
                 let max_scroll = vp.total_wrapped.saturating_sub(inner.height as usize);
-                state.scroll_up =
-                    max_scroll.saturating_sub(click_y * max_scroll / track_h.max(SCROLL_TRACK_MIN_H)) as u16;
+                state.scroll_up = max_scroll
+                    .saturating_sub(click_y * max_scroll / track_h.max(SCROLL_TRACK_MIN_H))
+                    as u16;
                 return;
             }
 
@@ -1514,8 +1557,8 @@ pub fn handle_mouse_event(
             // Click counting for double/triple click
             let now = Instant::now();
             let same_pos = mouse.last_click_pos == (m.column, m.row);
-            let fast =
-                now.duration_since(mouse.last_click_time) < Duration::from_millis(DOUBLE_CLICK_WINDOW_MS);
+            let fast = now.duration_since(mouse.last_click_time)
+                < Duration::from_millis(DOUBLE_CLICK_WINDOW_MS);
 
             if same_pos && fast {
                 mouse.click_count += 1;
@@ -1585,8 +1628,9 @@ pub fn handle_mouse_event(
                     // row on (or above) the top border row.
                     let click_y = m.row.saturating_sub(area.y + 1) as usize;
                     let max_scroll = vp.total_wrapped.saturating_sub(inner.height as usize);
-                    state.scroll_up =
-                        max_scroll.saturating_sub(click_y * max_scroll / track_h.max(SCROLL_TRACK_MIN_H)) as u16;
+                    state.scroll_up = max_scroll
+                        .saturating_sub(click_y * max_scroll / track_h.max(SCROLL_TRACK_MIN_H))
+                        as u16;
                 }
                 return;
             }
@@ -1717,11 +1761,15 @@ pub fn handle_mouse_event(
     }
 }
 
-fn execute_command(proto: &Protocol, args: &str, socket: &Path) -> Result<Vec<String>, String> {
+fn execute_command(
+    proto: &Protocol,
+    args: &str,
+    connect: &mut Connector<'_>,
+) -> Result<Vec<String>, String> {
     let mut console = TuiBufferConsole::new();
     let mut input_src = crate::console::NoInput;
 
-    let mut conn = match SocketConnection::connect(socket) {
+    let mut conn = match connect() {
         Ok(c) => c,
         Err(e) => {
             if let Some(offline) = &proto.offline {
@@ -1732,7 +1780,7 @@ fn execute_command(proto: &Protocol, args: &str, socket: &Path) -> Result<Vec<St
         }
     };
     conn.send_typed(&proto.name.to_string())?;
-    let _lines = proto.run_client(args, &mut conn, &mut console, &mut input_src)?;
+    let _lines = proto.run_client(args, conn.as_mut(), &mut console, &mut input_src)?;
     Ok(console.lines)
 }
 
@@ -2814,5 +2862,110 @@ mod tests {
             .filter(|&(x, y)| buf[(x, y)].symbol().chars().any(|c| c.is_control()))
             .count();
         assert_eq!(bad, 0, "control characters must never reach the buffer");
+    }
+}
+
+#[cfg(test)]
+mod connector_tests {
+    use super::*;
+    use std::net::{TcpListener, TcpStream};
+
+    /// The loopback the test connects at.
+    const LOCALHOST: &str = "127.0.0.1";
+    /// The terminator of one frame, as the wire speaks it.
+    const LINE_END: &[u8] = b"\n";
+    /// The echo protocol's command name.
+    const ECHO_COMMAND: &str = "echo";
+    /// The echo protocol's help line.
+    const ECHO_HELP: &str = "echo the args";
+    /// The port that asks the OS for a free one.
+    const EPHEMERAL_PORT: u16 = 0;
+    /// The first protocol of the array the test serves.
+    const FIRST_PROTOCOL: usize = 0;
+    /// The one argument the test's command carries.
+    const THE_ARGS: &str = "over tcp";
+
+    /// A connection over a TCP stream: the same newline-framed wire,
+    /// a transport the framework's own socket connection does not
+    /// speak.
+    struct StreamConn {
+        stream: TcpStream,
+        reader: std::io::BufReader<TcpStream>,
+    }
+
+    impl StreamConn {
+        fn connect(addr: (&str, u16)) -> Result<Self, String> {
+            let stream = TcpStream::connect(addr).map_err(|e| e.to_string())?;
+            let reader = std::io::BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
+            Ok(Self { stream, reader })
+        }
+    }
+
+    impl RawConnection for StreamConn {
+        fn send_bytes(&mut self, data: &[u8]) -> Result<(), String> {
+            use std::io::Write as _;
+            self.stream.write_all(data).map_err(|e| e.to_string())?;
+            self.stream.write_all(LINE_END).map_err(|e| e.to_string())?;
+            self.stream.flush().map_err(|e| e.to_string())
+        }
+
+        fn recv_bytes(&mut self) -> Result<Vec<u8>, String> {
+            use std::io::BufRead as _;
+            let mut line = String::new();
+            let read = self
+                .reader
+                .read_line(&mut line)
+                .map_err(|e| e.to_string())?;
+            if read == 0 {
+                return Err("connection closed".to_string());
+            }
+            Ok(line.into_bytes())
+        }
+    }
+
+    /// A protocol that echoes its args back as the command's lines.
+    fn echo_protocol() -> Protocol {
+        crate::Plugin::new(ECHO_COMMAND, ECHO_HELP)
+            .parse(|args: &str| Ok(args.to_string()))
+            .client(
+                |args: String, _: &mut dyn crate::Console, _: &mut dyn crate::InputSource| Ok(args),
+            )
+            .server(|args: String| Ok(args))
+            .client(
+                |args: String, out: &mut dyn crate::Console, _: &mut dyn crate::InputSource| {
+                    out.print_line(&args);
+                    Ok(())
+                },
+            )
+            .finalize(|| Ok(crate::ShellAction::Continue))
+    }
+
+    /// One command runs through the connector the embedder gave — a
+    /// TCP connection, not a socket path — and its answer lines land
+    /// in the log.
+    #[test]
+    fn a_command_runs_over_the_embedders_connector() {
+        let listener = TcpListener::bind((LOCALHOST, EPHEMERAL_PORT)).expect("a local port");
+        let port = listener.local_addr().expect("the address").port();
+        let served = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let stream = stream.expect("the connection");
+                let reader =
+                    std::io::BufReader::new(stream.try_clone().expect("the stream splits"));
+                let mut conn = StreamConn { stream, reader };
+                let _ = crate::ServerHandle::handle_connection(&[echo_protocol()], &mut conn, &());
+            }
+        });
+        let connect: Connector<'_> = Box::new(move || {
+            StreamConn::connect((LOCALHOST, port))
+                .map(|conn| Box::new(conn) as Box<dyn RawConnection>)
+        });
+        let protocols = [echo_protocol()];
+        let mut tui = BuiltinTui::with_connector(connect, &protocols);
+        let lines =
+            execute_command(&protocols[FIRST_PROTOCOL], THE_ARGS, &mut tui.connect).expect("the command runs");
+        assert_eq!(lines, vec![THE_ARGS.to_string()]);
+        drop(tui);
+        drop(served);
     }
 }
